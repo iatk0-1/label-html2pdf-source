@@ -11,6 +11,7 @@ import javafx.stage.Stage;
 public class MainApp extends Application {
 
     private static Stage primaryStage;
+    private static MainController mainController;
     private static final String APP_NAME = "现在买打印软件";
 
     private static void applyAppIcon(Stage stage) {
@@ -24,7 +25,7 @@ public class MainApp extends Application {
 
         // 记录应用启动
         Logger.info("========================================");
-        Logger.info("应用启动: " + APP_NAME + " v1.0.4");
+        Logger.info("应用启动: " + APP_NAME + " v1.0.5");
         Logger.info("Java 版本: " + System.getProperty("java.version"));
         Logger.info("操作系统: " + System.getProperty("os.name") + " " + System.getProperty("os.version"));
         Logger.info("用户目录: " + System.getProperty("user.home"));
@@ -39,7 +40,7 @@ public class MainApp extends Application {
         }
 
         // Show main window (FXML)
-        showMainWindow(stage);
+        showMainWindow(((LoginController) stage.getUserData()).getApiClient());
     }
 
     private boolean showLoginDialog(Stage owner) {
@@ -71,26 +72,6 @@ public class MainApp extends Application {
         } catch (Exception e) {
             e.printStackTrace();
             return false;
-        }
-    }
-
-    private void showMainWindow(Stage stage) {
-        try {
-            LoginController loginCtrl = (LoginController) stage.getUserData();
-
-            FXMLLoader loader = new FXMLLoader(getClass().getResource("main.fxml"));
-            Parent root = loader.load();
-
-            MainController controller = loader.getController();
-            controller.setApiClient(loginCtrl.getApiClient());
-
-            stage.setTitle(APP_NAME);
-            Scene scene = new Scene(root, 950, 700);
-            scene.getStylesheets().add(getClass().getResource("style.css").toExternalForm());
-            stage.setScene(scene);
-            stage.show();
-        } catch (Exception e) {
-            e.printStackTrace();
         }
     }
 
@@ -153,7 +134,7 @@ public class MainApp extends Application {
     }
 
     /**
-     * 显示主窗口（扫码登录成功后调用）
+     * 登录成功后显示主窗口。
      */
     public static void showMainWindow(ApiClient apiClient) {
         try {
@@ -161,12 +142,15 @@ public class MainApp extends Application {
             Parent root = loader.load();
 
             MainController controller = loader.getController();
+            if (mainController != null) mainController.stopSessionRefresh();
+            mainController = controller;
             controller.setApiClient(apiClient);
 
             primaryStage.setTitle(APP_NAME);
             Scene scene = new Scene(root, 950, 700);
             scene.getStylesheets().add(MainApp.class.getResource("style.css").toExternalForm());
             primaryStage.setScene(scene);
+            primaryStage.setOnHidden(event -> controller.stopSessionRefresh());
             primaryStage.show();
         } catch (Exception e) {
             e.printStackTrace();

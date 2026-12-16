@@ -72,6 +72,40 @@ class ApiClientSessionTest {
         assertEquals(java.util.Collections.nCopies(4, "Bearer fixture-qr-token"), authorizations);
     }
 
+    @Test void refreshReplacesTheQrCredentialForQueriesAndPrintWrites() throws Exception {
+        client.acceptSession(JsonParser.parseString(
+                "{\"userId\":7,\"accessToken\":\"fixture-qr-token\",\"expiresIn\":3600}").getAsJsonObject());
+        server.createContext("/api/v1/printer-accounts/session/refresh", exchange -> {
+            authorizations.add(exchange.getRequestHeaders().getFirst("Authorization"));
+            if ("POST".equals(exchange.getRequestMethod())) {
+                respond(exchange, 200, "{\"accessToken\":\"fixture-renewed-token\",\"expiresIn\":120}");
+            } else {
+                respond(exchange, 405, "");
+            }
+        });
+
+        assertEquals(600, client.getRefreshDelaySeconds());
+        client.refreshSession();
+        assertEquals(60, client.getRefreshDelaySeconds());
+        assertEquals(7L, client.getUserId());
+        client.fetchWaybillPage(query());
+        client.markPrinted(42L);
+        assertEquals(List.of("Bearer fixture-qr-token", "Bearer fixture-renewed-token",
+                "Bearer fixture-renewed-token"), authorizations);
+    }
+
+    @Test void temporaryRefreshFailureKeepsTheSessionButRevocationClearsIt() throws Exception {
+        client.login("fixture", "fixture-password");
+        server.createContext("/api/v1/printer-accounts/session/refresh", exchange ->
+                respond(exchange, revoked.get() ? 403 : 503, ""));
+        assertThrows(IOException.class, client::refreshSession);
+        client.fetchWaybillPage(query());
+        revoked.set(true);
+        assertThrows(IOException.class, client::refreshSession);
+        assertNull(client.getUserId());
+        assertThrows(IllegalStateException.class, () -> client.markPrinted(42L));
+    }
+
     @Test void permissionRevocationClearsCredentialAndDoesNotRepeatTheWrite() throws Exception {
         client.login("fixture", "fixture-password");
         revoked.set(true);

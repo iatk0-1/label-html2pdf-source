@@ -1,18 +1,26 @@
 package com.label;
 
+import javafx.animation.PauseTransition;
 import javafx.application.Platform;
 import javafx.beans.property.SimpleBooleanProperty;
 import javafx.beans.property.SimpleStringProperty;
 import javafx.collections.FXCollections;
 import javafx.collections.ObservableList;
 import javafx.concurrent.Task;
+import javafx.event.ActionEvent;
 import javafx.fxml.FXML;
 import javafx.scene.control.*;
 import javafx.scene.control.cell.CheckBoxTableCell;
+import javafx.scene.input.Clipboard;
+import javafx.scene.input.ClipboardContent;
 import javafx.scene.layout.HBox;
+import javafx.scene.layout.VBox;
 import javafx.stage.DirectoryChooser;
+import javafx.stage.FileChooser;
+import javafx.util.Duration;
 
 import java.io.File;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -31,7 +39,9 @@ public class MainController {
     // === Fetch tab ===
     @FXML private Button btnFetch;
     @FXML private Button btnPrintSelected;
+    @FXML private Button btnPrintedWaybills;
     @FXML private Label fetchStatusLabel;
+    @FXML private Label sessionStatusLabel;
     @FXML private Label printerStatusLabel;
     @FXML private ProgressBar progressBar;
     @FXML private TableView<WaybillItem> waybillTable;
@@ -86,6 +96,9 @@ public class MainController {
     @FXML private TabPane tabPane;
 
     private ApiClient apiClient;
+    private final PauseTransition sessionRefreshTimer = new PauseTransition();
+    private Task<Void> sessionRefreshTask;
+    private List<String> lastPrintedWaybills = List.of();
     private final ObservableList<WaybillItem> waybillItems = FXCollections.observableArrayList();
     private final ObservableList<WaybillItem> selectedItems = FXCollections.observableArrayList();
     private final Map<Long, WaybillItem> selectedById = new LinkedHashMap<>();
@@ -100,7 +113,51 @@ public class MainController {
 
     public void setApiClient(ApiClient client) {
         this.apiClient = client;
+        sessionRefreshTimer.setOnFinished(event -> refreshSession());
+        scheduleSessionRefresh(client.getRefreshDelaySeconds());
         loadPage(0, buildQuery(0));
+    }
+
+    private void scheduleSessionRefresh(long delaySeconds) {
+        sessionRefreshTimer.setDuration(Duration.seconds(delaySeconds));
+        sessionRefreshTimer.playFromStart();
+    }
+
+    void stopSessionRefresh() {
+        sessionRefreshTimer.stop();
+        if (sessionRefreshTask != null) sessionRefreshTask.cancel();
+    }
+
+    private void refreshSession() {
+        Task<Void> task = new Task<>() {
+            @Override protected Void call() throws Exception {
+                apiClient.refreshSession();
+                return null;
+            }
+        };
+        sessionRefreshTask = task;
+        task.setOnSucceeded(event -> finishSessionRefresh(null));
+        task.setOnFailed(event -> finishSessionRefresh(task.getException()));
+        Thread thread = new Thread(task, "printer-session-refresh");
+        thread.setDaemon(true);
+        thread.start();
+    }
+
+    private void finishSessionRefresh(Throwable failure) {
+        sessionRefreshTask = null;
+        sessionStatusLabel.setTooltip(failure == null ? null : new Tooltip(safeMessage(failure)));
+        if (apiClient.getUserId() == null) {
+            sessionStatusLabel.setText("登录已失效，请重新登录");
+            return;
+        }
+        long delaySeconds = apiClient.getRefreshDelaySeconds();
+        if (failure == null) {
+            sessionStatusLabel.setText("登录已续期");
+        } else {
+            sessionStatusLabel.setText("登录续期失败，稍后重试");
+            delaySeconds = Math.min(delaySeconds, 60);
+        }
+        scheduleSessionRefresh(delaySeconds);
     }
 
     @FXML
@@ -483,9 +540,10 @@ public class MainController {
             pageSizeBox.setDisable(false);
             processing = false;
             btnFetch.setDisable(false);
-            task.getValue().forEach(item -> item.setSelected(false));
+            List<WaybillItem> printed = task.getValue();
+            printed.forEach(item -> item.setSelected(false));
             updateFetchActionState();
-            showAlert("打印完成！成功: " + task.getValue().size() + " / " + selected.size());
+            showPrintResult(printed, selected.size());
         });
         task.setOnFailed(event -> {
             progressBar.setVisible(false);
@@ -497,6 +555,70 @@ public class MainController {
             showAlert("打印错误：" + safeMessage(task.getException()));
         });
         new Thread(task).start();
+    }
+
+    private void showPrintResult(List<WaybillItem> printed, int total) {
+        String summary = "已提交打印 " + printed.size() + " / " + total + " 张";
+        List<String> waybills = printed.stream()
+                .map(WaybillItem::getWaybillId)
+                .map(String::strip)
+                .filter(number -> !number.isEmpty())
+                .toList();
+        if (waybills.isEmpty()) {
+            showAlert(summary);
+            return;
+        }
+        lastPrintedWaybills = waybills;
+        btnPrintedWaybills.setDisable(false);
+        showPrintedWaybills(summary);
+    }
+
+    @FXML
+    private void onShowPrintedWaybills() {
+        showPrintedWaybills("最近一次打印提交成功的单号");
+    }
+
+    private void showPrintedWaybills(String summary) {
+        List<String> waybills = lastPrintedWaybills;
+        TextArea numbers = new TextArea(String.join("\n", waybills));
+        numbers.setEditable(false);
+        numbers.setPrefColumnCount(34);
+        numbers.setPrefRowCount(Math.max(4, Math.min(waybills.size(), 12)));
+        Label exportStatus = new Label();
+        Dialog<Void> dialog = new Dialog<>();
+        dialog.initOwner(btnPrintedWaybills.getScene().getWindow());
+        dialog.setTitle("打印单号");
+        dialog.setHeaderText(summary + " · 共 " + waybills.size() + " 个单号");
+        dialog.setResizable(true);
+        DialogPane pane = dialog.getDialogPane();
+        pane.setContent(new VBox(8, numbers, exportStatus));
+        ButtonType copy = new ButtonType("一键复制");
+        ButtonType save = new ButtonType("保存 TXT");
+        pane.getButtonTypes().addAll(copy, save, ButtonType.CLOSE);
+        ((Button) pane.lookupButton(ButtonType.CLOSE)).setText("关闭");
+        pane.lookupButton(copy).addEventFilter(ActionEvent.ACTION, event -> {
+            event.consume();
+            ClipboardContent content = new ClipboardContent();
+            content.putString(numbers.getText());
+            exportStatus.setText(Clipboard.getSystemClipboard().setContent(content)
+                    ? "已复制 " + waybills.size() + " 个单号" : "写入剪贴板失败，请重试");
+        });
+        pane.lookupButton(save).addEventFilter(ActionEvent.ACTION, event -> {
+            event.consume();
+            FileChooser chooser = new FileChooser();
+            chooser.setTitle("保存打印单号");
+            chooser.setInitialFileName("快递单号.txt");
+            chooser.getExtensionFilters().add(new FileChooser.ExtensionFilter("文本文件", "*.txt"));
+            File file = chooser.showSaveDialog(pane.getScene().getWindow());
+            if (file == null) return;
+            try {
+                Files.writeString(file.toPath(), String.join(System.lineSeparator(), waybills), StandardCharsets.UTF_8);
+                exportStatus.setText("已保存 " + waybills.size() + " 个单号");
+            } catch (IOException ex) {
+                exportStatus.setText("保存失败：" + safeMessage(ex));
+            }
+        });
+        dialog.showAndWait();
     }
 
     @FXML

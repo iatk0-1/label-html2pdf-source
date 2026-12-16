@@ -17,6 +17,7 @@
 
                 <HBox spacing="10" alignment="CENTER_LEFT">
                     <Label text="面单查询" styleClass="title"/>
+                    <Label fx:id="sessionStatusLabel" styleClass="sub-label"/>
                     <Region HBox.hgrow="ALWAYS"/>
                     <Label fx:id="fetchStatusLabel" styleClass="status-label"/>
                 </HBox>
@@ -65,6 +66,7 @@
                 <HBox spacing="10" alignment="CENTER_LEFT">
                     <Label fx:id="selectedCountLabel" text="已选中 0 条" styleClass="title"/>
                     <Button fx:id="btnPrintSelected" text="打印" onAction="#onPrintSelected" disable="true" styleClass="btn-accent"/>
+                    <Button fx:id="btnPrintedWaybills" text="查看最近打印单号" onAction="#onShowPrintedWaybills" disable="true"/>
                 </HBox>
 
                 <ProgressBar fx:id="progressBar" visible="false" prefWidth="99999"/>

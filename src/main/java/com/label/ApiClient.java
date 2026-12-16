@@ -2,6 +2,7 @@ package com.label;
 
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
+import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.google.gson.ToNumberPolicy;
@@ -17,16 +18,19 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicReference;
 /**
  * API 客户端，用于调用后端接口
  */
 public class ApiClient {
 
+    private static final long REFRESH_INTERVAL_SECONDS = 600;
     private final String baseUrl;
     private final HttpClient httpClient;
     private final Gson gson;
-    private volatile Long userId;
-    private volatile String accessToken;
+    private final AtomicReference<Session> session = new AtomicReference<>();
+
+    private record Session(Long userId, String accessToken, long refreshDelaySeconds) {}
 
     public ApiClient() {
         this("http://192.168.10.217:8080");
@@ -43,35 +47,82 @@ public class ApiClient {
     }
 
     public void setUserId(Long userId) {
-        this.userId = userId;
+        session.updateAndGet(current -> new Session(userId, current == null ? null : current.accessToken(),
+                current == null ? REFRESH_INTERVAL_SECONDS : current.refreshDelaySeconds()));
     }
 
     public void acceptSession(JsonObject response) throws IOException {
         // 任何不完整的登录响应都不能继续沿用之前账号的凭证。
-        accessToken = null;
-        userId = null;
-        if (!response.has("accessToken") || response.get("accessToken").isJsonNull()
-                || response.get("accessToken").getAsString().isBlank()) {
-            throw new IOException("服务未返回打印登录凭证，请确认后端和打印软件版本一致");
-        }
+        session.set(null);
+        String token = readAccessToken(response);
         if (!response.has("userId") || response.get("userId").isJsonNull()) {
             throw new IOException("打印登录响应缺少用户编号");
         }
-        this.userId = response.get("userId").getAsLong();
-        this.accessToken = response.get("accessToken").getAsString();
+        session.set(new Session(response.get("userId").getAsLong(), token, readRefreshDelay(response)));
     }
 
-    private HttpRequest.Builder requestBuilder(String url) {
+    private static String readAccessToken(JsonObject response) throws IOException {
+        JsonElement token = response.get("accessToken");
+        if (token == null || !token.isJsonPrimitive() || !token.getAsJsonPrimitive().isString()
+                || token.getAsString().isBlank()) {
+            throw new IOException("服务未返回打印登录凭证，请确认后端和打印软件版本一致");
+        }
+        return token.getAsString();
+    }
+
+    private static long readRefreshDelay(JsonObject response) {
+        JsonElement expiresIn = response.get("expiresIn");
+        if (expiresIn == null || !expiresIn.isJsonPrimitive() || !expiresIn.getAsJsonPrimitive().isNumber()) {
+            return REFRESH_INTERVAL_SECONDS;
+        }
+        return Math.max(1, Math.min(expiresIn.getAsLong() / 2, REFRESH_INTERVAL_SECONDS));
+    }
+
+    public long getRefreshDelaySeconds() {
+        Session current = session.get();
+        return current == null ? REFRESH_INTERVAL_SECONDS : current.refreshDelaySeconds();
+    }
+
+    public void refreshSession() throws IOException, InterruptedException {
+        Session current = requireSession();
+        String url = baseUrl + "/api/v1/printer-accounts/session/refresh";
+        HttpRequest request = requestBuilder(url, current)
+                .timeout(Duration.ofSeconds(15))
+                .header("Accept", "application/json")
+                .POST(HttpRequest.BodyPublishers.noBody())
+                .build();
+        HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+        if (response.statusCode() != 200) {
+            throw httpFailure("登录续期失败", response, current);
+        }
+        try {
+            JsonObject body = JsonParser.parseString(response.body()).getAsJsonObject();
+            session.compareAndSet(current,
+                    new Session(current.userId(), readAccessToken(body), readRefreshDelay(body)));
+        } catch (RuntimeException ex) {
+            throw new IOException("登录续期响应格式错误", ex);
+        }
+    }
+
+    private Session requireSession() {
+        Session current = session.get();
+        if (current == null || current.userId() == null || current.accessToken() == null) {
+            throw new IllegalStateException("打印登录已失效，请关闭软件后重新登录");
+        }
+        return current;
+    }
+
+    private HttpRequest.Builder requestBuilder(String url, Session current) {
         HttpRequest.Builder builder = HttpRequest.newBuilder().uri(URI.create(url));
-        String token = accessToken;
-        if (token != null && !token.isBlank()) builder.header("Authorization", "Bearer " + token);
+        if (current != null && current.accessToken() != null) {
+            builder.header("Authorization", "Bearer " + current.accessToken());
+        }
         return builder;
     }
 
-    private IOException httpFailure(String action, HttpResponse<String> response) {
+    private IOException httpFailure(String action, HttpResponse<String> response, Session requestSession) {
         if (response.statusCode() == 401 || response.statusCode() == 403) {
-            accessToken = null;
-            userId = null;
+            session.compareAndSet(requestSession, null);
         }
         String reason = "HTTP " + response.statusCode();
         try {
@@ -92,8 +143,7 @@ public class ApiClient {
      * 登录
      */
     public boolean login(String username, String password) throws IOException, InterruptedException {
-        accessToken = null;
-        userId = null;
+        session.set(null);
         String url = baseUrl + "/api/v1/printer-accounts/login";
 
         Map<String, String> requestBody = Map.of(
@@ -104,7 +154,7 @@ public class ApiClient {
         String requestJson = gson.toJson(requestBody);
         Logger.logHttpRequest("POST", url, requestJson);
 
-        HttpRequest request = requestBuilder(url)
+        HttpRequest request = requestBuilder(url, null)
                 .header("Content-Type", "application/json")
                 .POST(HttpRequest.BodyPublishers.ofString(requestJson))
                 .build();
@@ -114,13 +164,13 @@ public class ApiClient {
 
         if (response.statusCode() == 200) {
             acceptSession(JsonParser.parseString(response.body()).getAsJsonObject());
-            Logger.info("登录成功，用户ID: " + this.userId);
+            Logger.info("登录成功，用户ID: " + getUserId());
             return true;
         }
 
-        Logger.error("登录失败: HTTP " + response.statusCode() + " body=" + response.body());
+        Logger.error("登录失败: HTTP " + response.statusCode());
         if (response.statusCode() == 401) return false;
-        throw httpFailure("打印登录失败", response);
+        throw httpFailure("打印登录失败", response, null);
     }
 
     public record WaybillQuery(int page, int size, String keyword, String printFilter,
@@ -139,11 +189,8 @@ public class ApiClient {
     public record WaybillPage(List<WaybillData> items, long total, int page, int size) {}
 
     public WaybillPage fetchWaybillPage(WaybillQuery query) throws IOException, InterruptedException {
-        if (userId == null || accessToken == null) {
-            throw new IllegalStateException("打印登录已失效，请关闭软件后重新登录");
-        }
-
-        StringBuilder urlBuilder = new StringBuilder(baseUrl + "/api/v1/waybills?userId=" + userId);
+        Session current = requireSession();
+        StringBuilder urlBuilder = new StringBuilder(baseUrl + "/api/v1/waybills?userId=" + current.userId());
         addQuery(urlBuilder, "page", Integer.toString(query.page()));
         addQuery(urlBuilder, "size", Integer.toString(query.size()));
         addQuery(urlBuilder, "keyword", query.keyword());
@@ -157,7 +204,7 @@ public class ApiClient {
         String url = urlBuilder.toString();
         Logger.logHttpRequest("GET", url, null);
 
-        HttpRequest request = requestBuilder(url)
+        HttpRequest request = requestBuilder(url, current)
                 .header("Accept", "application/json")
                 .GET()
                 .build();
@@ -174,7 +221,7 @@ public class ApiClient {
         }
 
         Logger.error("拉取面单失败：HTTP " + response.statusCode());
-        throw httpFailure("拉取面单失败", response);
+        throw httpFailure("拉取面单失败", response, current);
     }
 
     private static void addQuery(StringBuilder url, String name, String value) {
@@ -315,13 +362,11 @@ public class ApiClient {
 
     private void postWaybillStatus(Long waybillDataId, String action)
             throws IOException, InterruptedException {
-        if (userId == null || accessToken == null) {
-            throw new IllegalStateException("打印登录已失效，请关闭软件后重新登录");
-        }
+        Session current = requireSession();
         String url = baseUrl + "/api/v1/waybills/" + waybillDataId + "/" + action;
         Logger.logHttpRequest("POST", url, null);
 
-        HttpRequest request = requestBuilder(url)
+        HttpRequest request = requestBuilder(url, current)
                 .header("Content-Type", "application/json")
                 .POST(HttpRequest.BodyPublishers.noBody())
                 .build();
@@ -331,24 +376,26 @@ public class ApiClient {
 
         if (response.statusCode() != 204) {
             Logger.error("更新面单打印状态失败：HTTP " + response.statusCode());
-            throw httpFailure("更新面单打印状态失败", response);
+            throw httpFailure("更新面单打印状态失败", response, current);
         }
 
         Logger.info("成功更新运单 " + waybillDataId + " 状态：" + action);
     }
 
     public Long getUserId() {
-        return userId;
+        Session current = session.get();
+        return current == null ? null : current.userId();
     }
 
     /**
      * 通用 GET 请求
      */
     public String get(String path) throws IOException, InterruptedException {
+        Session current = session.get();
         String url = baseUrl + path;
         Logger.logHttpRequest("GET", url, null);
 
-        HttpRequest request = requestBuilder(url)
+        HttpRequest request = requestBuilder(url, current)
                 .header("Accept", "application/json")
                 .GET()
                 .build();
@@ -361,17 +408,18 @@ public class ApiClient {
         }
 
         Logger.error("GET 请求失败：HTTP " + response.statusCode() + " " + response.body());
-        throw httpFailure("请求失败", response);
+        throw httpFailure("请求失败", response, current);
     }
 
     /**
      * 通用 POST 请求
      */
     public String post(String path, String jsonBody) throws IOException, InterruptedException {
+        Session current = session.get();
         String url = baseUrl + path;
         Logger.logHttpRequest("POST", url, jsonBody);
 
-        HttpRequest request = requestBuilder(url)
+        HttpRequest request = requestBuilder(url, current)
                 .header("Content-Type", "application/json")
                 .POST(HttpRequest.BodyPublishers.ofString(jsonBody))
                 .build();
@@ -384,6 +432,6 @@ public class ApiClient {
         }
 
         Logger.error("POST 请求失败：HTTP " + response.statusCode() + " " + response.body());
-        throw httpFailure("请求失败", response);
+        throw httpFailure("请求失败", response, current);
     }
 }
