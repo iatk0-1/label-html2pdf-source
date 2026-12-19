@@ -221,7 +221,7 @@ public class MainController {
         });
 
         printFilterBox.getItems().addAll("全部", "未打印", "已打印", "未生成", "已生成");
-        printFilterBox.setValue("全部");
+        printFilterBox.setValue("未打印");
         pageSizeBox.getItems().addAll("20", "50", "100", "200");
         pageSizeBox.setValue("20");
         pageSizeBox.valueProperty().addListener((obs, oldValue, newValue) -> {
@@ -698,7 +698,7 @@ public class MainController {
     private void onClearFilter() {
         if (processing) return;
         keywordField.clear();
-        printFilterBox.setValue("全部");
+        printFilterBox.setValue("未打印");
         orderQuickRange.setValue(null);
         waybillQuickRange.setValue(null);
         waybillDateFrom.setValue(null);
